@@ -92,6 +92,19 @@ The helper script is `scripts/si.py`.
 - `python3 scripts/si.py restore BACKUP SRC` copies the current `SRC` to a `backup` file first, then copies `BACKUP` onto `SRC`.
 - `python3 scripts/si.py removed-rules DIFF` reads a unified diff file. Use `-` for stdin. It prints each removed line that has text as `path:line: text`.
 
+## Session-end hook
+
+`python3 scripts/si.py hook --harness NAME` reads the hook payload on stdin and exits immediately.
+A detached worker loads the transcript, keeps the skills in `github.com/DiamonDinoia/skill-` repos, and queues accepted conclusions in `proposals.md` at the skill repo root.
+A drafter model writes the conclusions, a judge model from a different family accepts or rejects each one, and `~/.hermes/state/self-improvement/hook.log` records each run.
+`SI_PROPOSALS_DIR` overrides the target directory. A nested hook exits immediately when `SI_HOOK_ACTIVE` is in the environment.
+
+    Hermes config.yaml    hooks: {on_session_end: [{command: "python3 /path/si.py hook --harness hermes"}]}
+    Claude settings.json  "SessionEnd": [{"hooks": [{"type": "command", "command": "python3 /path/si.py hook --harness claude"}]}]
+    Codex hooks.json      "SessionEnd": [{"hooks": [{"type": "command", "command": "python3 /path/si.py hook --harness codex"}]}]
+
+opencode has no session-end event.
+
 ## Fork rule
 
 Installers fork this repo and each target skill. An installer pushes the changes to their own fork. Upstream PRs are manual.

@@ -3,12 +3,16 @@
 
 import argparse
 import datetime
+import json
 import os
 import re
 import shlex
 import shutil
+import sqlite3
 import stat
+import subprocess
 import sys
+import tempfile
 
 
 def out(msg, err=False):
@@ -294,6 +298,351 @@ def cmd_removed_rules(diff_arg):
     return 0
 
 
+# --- session-end hook ---
+# Defaults; the SI_* environment keys are the test seams for each one.
+HOOK_LOG = "~/.hermes/state/self-improvement/hook.log"
+STATE_DB = "~/.hermes/state.db"
+SKILL_ROOTS = "~/.hermes/skills:~/.claude/skills:~/.codex/skills:~/repos/skills"
+DRAFTER_MODEL = "Qwen/Qwen3.8-27B-FP8"
+JUDGE_MODEL = "moonshotai/Kimi-K3"
+
+SECRET_SUBS = [
+    (re.compile(r"(?i)(bearer\s+)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{6,}"), "sk-[REDACTED]"),
+    (re.compile(r"(?i)([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Za-z0-9_]*)"
+                r"\s*[=:]\s*(\"[^\"]*\"|'[^']*'|\S+)"), r"\1=[REDACTED]"),
+]
+
+def redact(text):
+    # secrets must never reach a model call or a proposal
+    for pat, repl in SECRET_SUBS:
+        text = pat.sub(repl, text)
+    return text
+
+def json_list(text):
+    # pull the JSON array out of a model reply that can wrap it in fences or prose
+    text = re.sub(r"```[a-zA-Z]*", "", text)
+    fallback = []
+    for start, ch in enumerate(text):
+        if ch != "[":
+            continue
+        end = text.find("]", start)
+        while end >= 0:
+            try:
+                data = json.loads(text[start:end + 1])
+            except ValueError:
+                end = text.find("]", end + 1)
+                continue
+            if isinstance(data, list):
+                if data and isinstance(data[0], dict):
+                    return data
+                if not fallback:
+                    fallback = data
+            break
+    return fallback
+
+def clip(text, budget=60000):
+    if len(text) <= budget:
+        return text
+    return text[:budget * 2 // 3] + "\n...[transcript clipped]...\n" + text[-budget // 3:]
+
+def prompt_section(title):
+    # one "## <title>" block of references/prompts.md builds each prompt
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                        os.pardir, "references", "prompts.md")
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    marker = "\n## " + title + "\n"
+    start = text.find(marker)
+    if start < 0:
+        raise ValueError("no section %r in prompts.md" % title)
+    end = text.find("\n## ", start + len(marker))
+    return text[start + len(marker):end if end >= 0 else len(text)].strip()
+
+def drafter_prompt(excerpt):
+    return (
+        "# THE WORK\n"
+        "You read the transcript of one finished agent session. Find the skill faults the "
+        "session showed. A fault is a missing, wrong or ignored instruction in one loaded "
+        "skill, not a one-off slip.\n"
+        "Write one conclusion per fault. Reply with only a JSON array. Each element has the "
+        'keys "skill", "finding", "proposed_change" and "evidence". The evidence is one '
+        "verbatim quote from the transcript. Reply with [] when the transcript shows no "
+        "fault. Do not invent a fault or a quote.\n\n"
+        + prompt_section("Generalize rule")
+        + "\n\n# TRANSCRIPT\n" + excerpt + "\n")
+
+def judge_prompt(excerpt, conclusions):
+    return (
+        "# THE WORK\n"
+        "You are the independent judge. A drafter read the transcript below and wrote the "
+        "conclusions under CONCLUSIONS. Decide each conclusion on your own reading. Accept a "
+        "conclusion only when its evidence quote supports its finding and its proposed change "
+        "would have prevented the fault. Reply with only a JSON array, one element per "
+        'conclusion in the same order, each {"verdict": "accept" or "reject", "reason": '
+        '"<one line>"}.\n\n'
+        + prompt_section("Reviewer")
+        + "\n\n# CONCLUSIONS\n" + json.dumps(conclusions, indent=1)
+        + "\n\n# TRANSCRIPT\n" + excerpt + "\n")
+
+def model_call(prompt, model):
+    # one hermes chat call; SI_HOOK_ACTIVE stops the hook from recursing into this script
+    fd, path = tempfile.mkstemp(suffix=".md")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(prompt)
+    try:
+        env = dict(os.environ, SI_HOOK_ACTIVE="1")
+        # low is the one level both flatiron models accept (Qwen: xhigh/medium/low, Kimi: low/high/max)
+        res = subprocess.run(
+            [os.environ.get("SI_HERMES", "hermes"), "chat", "-Q",
+             "--query-file", path, "-m", model, "--provider", "flatiron",
+             "--reasoning", "low", "--max-turns", "1"],
+            capture_output=True, text=True, timeout=900, env=env)
+    finally:
+        os.unlink(path)
+    if res.returncode != 0 and not res.stdout.strip():
+        raise RuntimeError("hermes chat failed: %s"
+                           % (res.stderr + res.stdout).strip()[:400])
+    if res.returncode != 0:
+        # a bounded run can stop after the answer; the answer still counts
+        with open(hook_log(), "a", encoding="utf-8") as fh:
+            fh.write("hook model %s: hermes chat rc=%d\n" % (model, res.returncode))
+    return res.stdout
+
+def skill_view_names(tool_calls):
+    names = []
+    try:
+        items = json.loads(tool_calls)
+    except ValueError:
+        return names
+    for item in items:
+        fn = item.get("function", {})
+        if fn.get("name") != "skill_view":
+            continue
+        try:
+            name = json.loads(fn.get("arguments", "{}")).get("name")
+        except ValueError:
+            continue
+        if name:
+            names.append(name)
+    return names
+
+def hermes_transcript(db_path, session_id):
+    """Return (text, skill names, skip reason) for one session of state.db."""
+    con = sqlite3.connect("file:%s?mode=ro" % os.path.realpath(db_path), uri=True)
+    try:
+        row = con.execute(
+            "SELECT source, created_source, parent_session_id FROM sessions WHERE id=?",
+            (session_id,)).fetchone()
+        if row is None:
+            return "", [], "no such session"
+        source, created_source, parent = row
+        if parent:
+            return "", [], "child session"
+        if "oneshot" in (source, created_source) or "cron" in (source, created_source):
+            return "", [], "one-shot or cron session"
+        parts, names = [], []
+        for role, content, tool_calls in con.execute(
+                "SELECT role, content, tool_calls FROM messages"
+                " WHERE session_id=? ORDER BY timestamp, id", (session_id,)):
+            if content:
+                parts.append("%s: %s" % (role, content))
+            if tool_calls:
+                names += skill_view_names(tool_calls)
+        return "\n".join(parts), names, ""
+    finally:
+        con.close()
+
+def claude_transcript(path):
+    parts, names = [], []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            msg = item.get("message") or {}
+            for block in (msg.get("content") or []):
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text" and block.get("text"):
+                    parts.append("%s: %s" % (msg.get("role", "?"), block["text"]))
+                elif block.get("type") == "tool_use" and block.get("name") == "Skill":
+                    name = ((block.get("input") or {}).get("skill") or "").split(",")[0].strip()
+                    if name:
+                        names.append(name)
+    return "\n".join(parts), names
+
+SKILL_MD = re.compile(r'([^\s"\'\\]+/([^/"\s\'\\]+)/SKILL\.md)')
+
+def codex_transcript(path):
+    # a SKILL.md read names the skill by the path the tool call carried
+    parts, names = [], []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            payload = item.get("payload") or {}
+            if payload.get("type") == "function_call":
+                for m in SKILL_MD.finditer(payload.get("arguments", "")):
+                    names.append(m.group(1))
+            elif payload.get("type") == "message":
+                for block in (payload.get("content") or []):
+                    if isinstance(block, dict) and block.get("text"):
+                        parts.append("%s: %s" % (payload.get("role", "?"), block["text"]))
+    return "\n".join(parts), names
+
+def skill_dirs(hint, roots):
+    # a loader can hand a path (Codex) or a bare name (Hermes, Claude)
+    if os.path.isdir(hint):
+        return [hint] if "SKILL.md" in os.listdir(hint) else []
+    found = []
+    for root in roots:
+        root = os.path.expanduser(root)
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            rel = os.path.relpath(dirpath, root)
+            depth = 0 if rel == "." else rel.count(os.sep) + 1
+            dirnames[:] = sorted(d for d in dirnames if d != ".git" and depth < 3)
+            if os.path.basename(dirpath) == hint and "SKILL.md" in filenames:
+                found.append(dirpath)
+    return found
+
+def git_origin(path):
+    try:
+        res = subprocess.run(["git", "-C", path, "remote", "get-url", "origin"],
+                             capture_output=True, text=True, timeout=10)
+    except OSError:
+        return ""
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+def skill_repo(skill_dir):
+    # the skill must live in a DiamonDinoia skill- repo on github.com
+    root = os.path.realpath(skill_dir)
+    while True:
+        if os.path.exists(os.path.join(root, ".git")):
+            origin = git_origin(root)
+            return root if "github.com" in origin and "DiamonDinoia/skill-" in origin else None
+        parent = os.path.dirname(root)
+        if parent == root:
+            return None
+        root = parent
+
+def qualifying(hints, roots):
+    kept, seen = [], set()
+    for hint in hints:
+        name = os.path.basename(os.path.normpath(hint))
+        if name in seen:
+            continue
+        seen.add(name)
+        for cand in skill_dirs(hint, roots):
+            repo = skill_repo(cand)
+            if repo:
+                kept.append((name, os.path.realpath(cand), repo))
+                break
+    return kept
+
+def hook_log():
+    return os.environ.get("SI_HOOK_LOG") or os.path.expanduser(HOOK_LOG)
+
+def append_proposals(target_dir, meta, conclusions):
+    os.makedirs(target_dir, exist_ok=True)
+    with open(os.path.join(target_dir, "proposals.md"), "a", encoding="utf-8") as fh:
+        for c in conclusions:
+            fh.write("## %s hook %s session %s\n" % (meta["date"], meta["harness"], meta["session"]))
+            fh.write("- skill: %s\n" % c.get("skill", ""))
+            fh.write("- drafter: %s\n" % meta["drafter"])
+            fh.write("- judge: %s\n" % meta["judge"])
+            fh.write("- finding: %s\n" % c.get("finding", ""))
+            fh.write("- proposed change: %s\n" % c.get("proposed_change", ""))
+            fh.write("- evidence: %s\n" % json.dumps(c.get("evidence", "")))
+
+def run_worker(payload, harness):
+    session_id = payload.get("session_id") or ""
+    log = hook_log()
+
+    def note(msg):
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write("%s hook %s session %s: %s\n"
+                     % (datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        harness, session_id, msg))
+
+    try:
+        if harness == "hermes":
+            text, names, skip = hermes_transcript(
+                os.environ.get("SI_STATE_DB") or os.path.expanduser(STATE_DB), session_id)
+            if skip:
+                note("skip: " + skip)
+                return 0
+        elif harness == "claude":
+            text, names = claude_transcript(payload.get("transcript_path", ""))
+        else:
+            text, names = codex_transcript(payload.get("transcript_path", ""))
+        roots = (os.environ.get("SI_SKILL_ROOTS") or SKILL_ROOTS).split(os.pathsep)
+        kept = qualifying(names, roots)
+        if not kept:
+            note("skip: no skill in a github.com/DiamonDinoia/skill- repo was loaded")
+            return 0
+        excerpt = redact(clip(text))
+        drafter = [redact_obj(c) for c in json_list(model_call(drafter_prompt(excerpt), DRAFTER_MODEL))]
+        if not drafter:
+            note("no conclusions")
+            return 0
+        verdicts = json_list(model_call(judge_prompt(excerpt, drafter), JUDGE_MODEL))
+        accepted = [c for i, c in enumerate(drafter)
+                    if i < len(verdicts) and str(verdicts[i].get("verdict", "")).lower() == "accept"]
+        meta = {
+            "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "session": session_id, "harness": harness,
+            "drafter": DRAFTER_MODEL, "judge": JUDGE_MODEL,
+        }
+        target = os.environ.get("SI_PROPOSALS_DIR")
+        by_repo = {}
+        for c in accepted:
+            repo = next((r for n, _, r in kept if n == c.get("skill")), kept[0][2])
+            by_repo.setdefault(target or repo, []).append(c)
+        for dir_name, conclusions in by_repo.items():
+            append_proposals(dir_name, meta, conclusions)
+        note("conclusions %d accepted %d" % (len(drafter), len(accepted)))
+    except Exception as exc:
+        note("error: %s" % exc)
+    return 0
+
+def redact_obj(item):
+    return {k: redact(v) if isinstance(v, str) else v for k, v in item.items()}
+
+def cmd_hook(harness, worker):
+    # SI_HOOK_ACTIVE is set on every model call this hook starts
+    if "SI_HOOK_ACTIVE" in os.environ:
+        return 0
+    payload_text = sys.stdin.read()
+    if worker:
+        try:
+            payload = json.loads(payload_text or "{}")
+        except ValueError:
+            out("hook: payload is not JSON", err=True)
+            return 2
+        return run_worker(payload, harness)
+    log = hook_log()
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    logfh = open(log, "ab")
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, os.path.realpath(__file__), "hook", "--harness", harness, "--worker"],
+            stdin=subprocess.PIPE, stdout=logfh, stderr=logfh, start_new_session=True)
+        proc.stdin.write(payload_text.encode("utf-8", "surrogateescape"))
+        proc.stdin.close()
+    except OSError as exc:
+        out("hook: worker not started: %s" % exc, err=True)
+        return 1
+    finally:
+        logfh.close()
+    return 0
+
 def main(argv=None):
     # a name can carry raw bytes: write them back unchanged instead of raising
     for stream in (sys.stdout, sys.stderr):
@@ -310,11 +659,16 @@ def main(argv=None):
     p.add_argument("src")
     p = sub.add_parser("removed-rules")
     p.add_argument("diff")
+    p = sub.add_parser("hook")
+    p.add_argument("--harness", required=True, choices=["hermes", "claude", "codex"])
+    p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.command == "backup":
         return cmd_backup(args.src, args.dest)
     if args.command == "restore":
         return cmd_restore(args.backup, args.src)
+    if args.command == "hook":
+        return cmd_hook(args.harness, args.worker)
     return cmd_removed_rules(args.diff)
 
 

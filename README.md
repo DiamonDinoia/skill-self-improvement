@@ -18,6 +18,20 @@ The loop obeys seven rules.
 6. The baseline wins when scores are equal. A failing judge, a regressed task check, or an unclear result also keeps the baseline.
 7. The approval request gives one line for each removed rule line and for each removed guardrail line, and labels a removed line that only cuts an example of a surviving rule.
 
+## Session-end hook
+
+`skills/self-improvement/scripts/si.py hook --harness NAME` reads the hook payload on stdin and exits immediately.
+A detached worker loads the transcript, keeps the skills in `github.com/DiamonDinoia/skill-` repos, and queues accepted conclusions in `proposals.md` at the skill repo root.
+A drafter model writes the conclusions and a judge model from a different family accepts or rejects each one.
+Set `SI_PROPOSALS_DIR` to override the target directory. Each run appends to `~/.hermes/state/self-improvement/hook.log`.
+Each harness gets one hook entry. `SI_HOOK_ACTIVE` in the environment stops nested runs.
+
+    Hermes config.yaml    hooks: {on_session_end: [{command: "python3 /path/si.py hook --harness hermes"}]}
+    Claude settings.json  "SessionEnd": [{"hooks": [{"type": "command", "command": "python3 /path/si.py hook --harness claude"}]}]
+    Codex hooks.json      "SessionEnd": [{"hooks": [{"type": "command", "command": "python3 /path/si.py hook --harness codex"}]}]
+
+opencode has no session-end event.
+
 ## Install
 
 Fork this repository, clone your fork, then in the harness you want the skill in, tell the agent: "Follow INSTALL.md in this repo". The agent installs the skill by a link into its own harness.
