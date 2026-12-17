@@ -724,3 +724,63 @@ def test_backup_fifo_in_tree_refused_before_fill(tmp_path, monkeypatch, capsys):
     assert rc == 2
     assert os.path.realpath(src / "sub" / "pipe") in capsys.readouterr().err
     assert list(dest.iterdir()) == []  # the reserved tree is removed
+
+
+GOOD_LESSON = "## L-001\n\nDate: 2026-12-17\nEvidence: runs/R1/winner.diff\nSupersedes: none\n\nA lesson.\n"
+
+
+def evidence_fixture(tmp_path):
+    """A data dir with one complete contrast run R1 and a lessons file that cites it."""
+    data = tmp_path / "data"
+    (data / "runs/R1/probes/baseline/base1").mkdir(parents=True)
+    (data / "runs/R1/probes/g1").mkdir()
+    (data / "runs/R1/winner.diff").write_text("diff\n")
+    lessons = tmp_path / "lessons.md"
+    lessons.write_text("# Lessons\n\n" + GOOD_LESSON)
+    return data, lessons
+
+
+def test_evidence_passes_on_a_complete_run(tmp_path):
+    data, lessons = evidence_fixture(tmp_path)
+    r = run_si("evidence", str(lessons), "--data", str(data))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.startswith("evidence: L-001 cites run R1:")
+
+
+# One planted defect per clause of the check: mutator, expected stderr fragment.
+EVIDENCE_DEFECTS = {
+    "no entry": (lambda d, l: l.write_text("# Lessons\n"), "has no L-NNN entry"),
+    "no Evidence line": (lambda d, l: l.write_text(GOOD_LESSON.replace("Evidence:", "Source:")),
+                         "has no Evidence line"),
+    "outside runs/": (lambda d, l: l.write_text(GOOD_LESSON.replace("runs/R1/", "notes/")),
+                      "not a path under runs/RUN_ID/"),
+    "parent escape": (lambda d, l: l.write_text(GOOD_LESSON.replace("runs/R1/", "runs/../R1/")),
+                      "not a path under runs/RUN_ID/"),
+    "cited path missing": (lambda d, l: l.write_text(GOOD_LESSON.replace("winner.diff", "x.md")),
+                           "cited path runs/R1/x.md does not exist"),
+    "empty baseline": (lambda d, l: shutil.rmtree(d / "runs/R1/probes/baseline/base1"),
+                       "has no baseline probe"),
+    "no candidate probe": (lambda d, l: shutil.rmtree(d / "runs/R1/probes/g1"),
+                           "has no candidate probe"),
+    "no winner.diff": (lambda d, l: (l.write_text(GOOD_LESSON.replace("winner.diff", "probes")),
+                                     (d / "runs/R1/winner.diff").unlink()),
+                       "has no winner.diff"),
+    "only an earlier entry cites a run": (
+        lambda d, l: l.write_text(GOOD_LESSON + "\n## L-002\n\nEvidence: none\n"),
+        "L-002 cites none"),
+}
+
+
+def test_evidence_fails_on_each_planted_defect(tmp_path):
+    for name, (plant, expect) in EVIDENCE_DEFECTS.items():
+        data, lessons = evidence_fixture(tmp_path / name.replace(" ", "_"))
+        plant(data, lessons)
+        r = run_si("evidence", str(lessons), "--data", str(data))
+        assert r.returncode == 1, name
+        assert expect in r.stderr, (name, r.stderr)
+    print("evidence check fails on %d planted defects: %s" % (len(EVIDENCE_DEFECTS), ", ".join(EVIDENCE_DEFECTS)))
+
+
+def test_evidence_missing_lessons_file_exits_2(tmp_path):
+    r = run_si("evidence", str(tmp_path / "none.md"), "--data", str(tmp_path))
+    assert r.returncode == 2

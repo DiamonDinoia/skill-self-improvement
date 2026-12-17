@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- `si.py evidence` reads the last lessons entry and stops an adoption that does not cite a contrast run: a baseline probe, a candidate probe and `winner.diff`.
+- Each adoption appends one lessons entry. A confounded contrast gives `NO_ENTRY` in place of a lesson.
+- The session-end hook marks its proposals as leads. A proposal goes into a skill only through a loop run.
+
 ## 0.3.0
 
 - `INSTALL.md` detects the environment and asks one batched question message with the detected defaults. It shows the plan. The agent acts after the user approves the plan.

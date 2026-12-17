@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Backup, restore and removed-rule helpers for skill self-improvement."""
+"""Backup, restore, removed-rule, evidence and hook helpers for skill self-improvement."""
 
 import argparse
 import datetime
@@ -303,6 +303,12 @@ def cmd_removed_rules(diff_arg):
 HOOK_LOG = "~/.hermes/state/self-improvement/hook.log"
 STATE_DB = "~/.hermes/state.db"
 SKILL_ROOTS = "~/.hermes/skills:~/.claude/skills:~/.codex/skills:~/repos/skills"
+PROPOSALS_HEADER = (
+    "# Proposals\n\n"
+    "Each entry is a lead from one session, not a tested change. Do not apply an entry to a\n"
+    "skill file. A lead goes into a skill only through a self-improvement loop run on a task\n"
+    "that shows the fault.\n\n"
+)
 DRAFTER_MODEL = "Qwen/Qwen3.8-27B-FP8"
 JUDGE_MODEL = "moonshotai/Kimi-K3"
 
@@ -550,7 +556,11 @@ def hook_log():
 
 def append_proposals(target_dir, meta, conclusions):
     os.makedirs(target_dir, exist_ok=True)
-    with open(os.path.join(target_dir, "proposals.md"), "a", encoding="utf-8") as fh:
+    path = os.path.join(target_dir, "proposals.md")
+    new = not os.path.exists(path)
+    with open(path, "a", encoding="utf-8") as fh:
+        if new:
+            fh.write(PROPOSALS_HEADER)
         for c in conclusions:
             fh.write("## %s hook %s session %s\n" % (meta["date"], meta["harness"], meta["session"]))
             fh.write("- skill: %s\n" % c.get("skill", ""))
@@ -643,6 +653,47 @@ def cmd_hook(harness, worker):
         logfh.close()
     return 0
 
+def cmd_evidence(lessons, data):
+    # the last L-NNN entry is the record of this adoption; it must cite a contrast run
+    try:
+        with open(lessons, encoding="utf-8") as fh:
+            parts = re.split(r"^## (L-\d+)[ \t]*$", fh.read(), flags=re.M)
+    except OSError as exc:
+        out("evidence: %s" % exc, err=True)
+        return 2
+    if len(parts) < 3:
+        out("evidence: %s has no L-NNN entry" % lessons, err=True)
+        return 1
+    lid, body = parts[-2], parts[-1]
+    m = re.search(r"^Evidence:[ \t]*(\S+)", body, re.M)
+    if not m:
+        out("evidence: %s has no Evidence line" % lid, err=True)
+        return 1
+    cited = m.group(1)
+    seg = cited.split("/")
+    if len(seg) < 2 or seg[0] != "runs" or not seg[1] or ".." in seg:
+        out("evidence: %s cites %s, not a path under runs/RUN_ID/" % (lid, cited), err=True)
+        return 1
+    run = os.path.join(data, "runs", seg[1])
+    probes = os.path.join(run, "probes")
+    baseline = os.path.join(probes, "baseline")
+    errors = []
+    if not os.path.exists(os.path.join(data, cited)):
+        errors.append("cited path %s does not exist" % cited)
+    if not (os.path.isdir(baseline) and os.listdir(baseline)):
+        errors.append("run %s has no baseline probe" % seg[1])
+    if not (os.path.isdir(probes) and set(os.listdir(probes)) - {"baseline"}):
+        errors.append("run %s has no candidate probe" % seg[1])
+    if not os.path.isfile(os.path.join(run, "winner.diff")):
+        errors.append("run %s has no winner.diff" % seg[1])
+    for e in errors:
+        out("evidence: %s: %s" % (lid, e), err=True)
+    if errors:
+        return 1
+    out("evidence: %s cites run %s: it holds a baseline probe, a candidate probe and winner.diff"
+        % (lid, seg[1]))
+    return 0
+
 def main(argv=None):
     # a name can carry raw bytes: write them back unchanged instead of raising
     for stream in (sys.stdout, sys.stderr):
@@ -659,6 +710,9 @@ def main(argv=None):
     p.add_argument("src")
     p = sub.add_parser("removed-rules")
     p.add_argument("diff")
+    p = sub.add_parser("evidence")
+    p.add_argument("lessons")
+    p.add_argument("--data", required=True)
     p = sub.add_parser("hook")
     p.add_argument("--harness", required=True, choices=["hermes", "claude", "codex"])
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -667,6 +721,8 @@ def main(argv=None):
         return cmd_backup(args.src, args.dest)
     if args.command == "restore":
         return cmd_restore(args.backup, args.src)
+    if args.command == "evidence":
+        return cmd_evidence(args.lessons, args.data)
     if args.command == "hook":
         return cmd_hook(args.harness, args.worker)
     return cmd_removed_rules(args.diff)

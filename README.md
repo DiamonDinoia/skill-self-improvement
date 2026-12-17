@@ -18,11 +18,14 @@ The loop obeys seven rules.
 6. The baseline wins when scores are equal. A failing judge, a regressed task check, or an unclear result also keeps the baseline.
 7. The approval request gives one line for each removed rule line and for each removed guardrail line, and labels a removed line that only cuts an example of a surviving rule.
 
+Each adoption appends one entry to `references/lessons.md` of the target skill. The entry cites the run that supports the change. `si.py evidence` stops an adoption when the cited run has no baseline probe, no candidate probe, or no winner diff. A confounded contrast gives the line `NO_ENTRY` in place of a lesson.
+
 ## Session-end hook
 
 `skills/self-improvement/scripts/si.py hook --harness NAME` reads the hook payload on stdin and exits immediately.
 A detached worker loads the transcript, keeps the skills in `github.com/DiamonDinoia/skill-` repos, and queues accepted conclusions in `proposals.md` at the skill repo root.
 A drafter model writes the conclusions and a judge model from a different family accepts or rejects each one.
+A proposal is a lead, not a tested change: do not apply it to a skill file. It goes into a skill only through a loop run on a task that shows the fault.
 Set `SI_PROPOSALS_DIR` to override the target directory. Each run appends to `~/.hermes/state/self-improvement/hook.log`.
 Each harness gets one hook entry. `SI_HOOK_ACTIVE` in the environment stops nested runs.
 

@@ -54,7 +54,7 @@ def check(text):
     fm = parse_frontmatter(text)
     if fm.get("name") != "self-improvement":
         errors.append(f"name: {fm.get('name')!r}")
-    if fm.get("version") != "0.3.0":
+    if fm.get("version") != "0.4.0":
         errors.append(f"version: {fm.get('version')!r}")
     if "MIT" not in fm.get("license", ""):
         errors.append(f"license: {fm.get('license')!r}")
@@ -74,7 +74,7 @@ def check(text):
 def test_frontmatter():
     fm = parse_frontmatter(SKILL_MD.read_text())
     assert fm["name"] == "self-improvement"
-    assert fm["version"] == "0.3.0"
+    assert fm["version"] == "0.4.0"
     assert "MIT" in fm["license"]
     assert fm["description"].startswith("Use when")
 
@@ -249,6 +249,11 @@ def pin_lessons(text):
         errors.append("lessons.md misses the L-NNN id rule")
     return errors
 
+def pin_evidence_gate(text):
+    """Adoption needs a cited contrast run, NO_ENTRY on confounded evidence, and hook proposals stay leads."""
+    return [f"SKILL.md misses {w!r}" for w in
+            ("si.py evidence references/lessons.md", "`NO_ENTRY`", "A proposal is a lead") if w not in text]
+
 def pin_candidate_ids(text):
     return [f"candidate id scheme misses {w!r}"
             for w in ("s1g", "s1d", "skg", "skd") if w not in text]
@@ -316,6 +321,11 @@ MUTATIONS = [
     ("baseline-before-Propose step order", SKILL_MD, pin_step_order, old_step_order),
     ("references/lessons.md Supersedes rule", LESSONS_MD, pin_lessons,
      lambda t: drop_lines(t, "Supersedes")),
+    ("evidence check step", SKILL_MD, pin_evidence_gate,
+     lambda t: t.replace("si.py evidence references/lessons.md", "si.py check")),
+    ("NO_ENTRY rule", SKILL_MD, pin_evidence_gate, lambda t: t.replace("`NO_ENTRY`", "no entry")),
+    ("hook proposals are leads", SKILL_MD, pin_evidence_gate,
+     lambda t: drop_lines(t, "A proposal is a lead")),
     ("sequential CAND_ID scheme", SKILL_MD, pin_candidate_ids,
      lambda t: t.replace("and `s1g`, `s1d` up to `skg`, `skd` in `sequential` mode",
                          "and `s1`..`sk` in `sequential` mode")),

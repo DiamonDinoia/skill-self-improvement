@@ -206,6 +206,11 @@ def test_accepted_written_rejected_not(tmp_path, monkeypatch):
     assert SESSION_ID in text
     assert "Qwen/Qwen3.8-27B-FP8" in text
     assert "moonshotai/Kimi-K3" in text
+    # the header marks every entry as an untested lead, written once per file
+    assert text.startswith(mod.PROPOSALS_HEADER)
+    mod.append_proposals(str(proposals), {"date": "d", "harness": "h", "session": "s",
+                                          "drafter": "m", "judge": "j"}, [{"skill": "x"}])
+    assert (proposals / "proposals.md").read_text().count("# Proposals") == 1
 
 
 def test_hook_returns_under_two_seconds(tmp_path, monkeypatch):
