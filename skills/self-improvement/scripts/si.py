@@ -653,6 +653,41 @@ def cmd_hook(harness, worker):
         logfh.close()
     return 0
 
+EFFECTS = ("helped", "hurt", "no observed effect", "confounded")
+
+
+def live_runs(run, names):
+    """The run folders among NAMES that are inside RUN and hold a trajectory."""
+    # a run that left no trajectory is not evidence
+    live = set()
+    for name in names:
+        path = os.path.realpath(os.path.join(run, name))
+        log = os.path.join(path, "trajectory.md")
+        if inside(path, run) and os.path.isfile(log) and os.path.getsize(log):
+            live.add(path)
+    return live
+
+
+def effect_errors(body, run):
+    """Compare the claimed effect of an entry with the runs that it names."""
+    field = {k: v.strip() for k, v in re.findall(r"^(Effect|With|Without):(.*)$", body, re.M)}
+    effect = field.get("Effect")
+    if effect not in EFFECTS:
+        return ["the Effect line is not one of: %s" % ", ".join(EFFECTS)]
+    no_entry = re.search(r"^NO_ENTRY\b", body, re.M)
+    if effect in ("no observed effect", "confounded"):
+        return [] if no_entry else ["effect '%s' needs NO_ENTRY in place of a lesson" % effect]
+    if no_entry:
+        return ["effect '%s' contradicts NO_ENTRY" % effect]
+    changed, other = (live_runs(run, field.get(k, "").split()) for k in ("With", "Without"))
+    # a baseline run never has the change
+    changed = {p for p in changed if not inside(p, os.path.join(run, "probes", "baseline"))}
+    if min(len(changed), len(other)) < 2 or changed & other:
+        return ["effect '%s' needs 2 live candidate runs on the With line and 2 other live runs on"
+                " the Without line, as paths in the run folder with spaces between them" % effect]
+    return []
+
+
 def cmd_evidence(lessons, data):
     # the last L-NNN entry is the record of this adoption; it must cite a contrast run
     try:
@@ -680,17 +715,18 @@ def cmd_evidence(lessons, data):
     errors = []
     if not os.path.exists(os.path.join(data, cited)):
         errors.append("cited path %s does not exist" % cited)
-    if not (os.path.isdir(baseline) and os.listdir(baseline)):
+    if not (os.path.isdir(baseline) and live_runs(baseline, os.listdir(baseline))):
         errors.append("run %s has no baseline probe" % seg[1])
-    if not (os.path.isdir(probes) and set(os.listdir(probes)) - {"baseline"}):
+    if not (os.path.isdir(probes) and live_runs(probes, set(os.listdir(probes)) - {"baseline"})):
         errors.append("run %s has no candidate probe" % seg[1])
     if not os.path.isfile(os.path.join(run, "winner.diff")):
         errors.append("run %s has no winner.diff" % seg[1])
+    errors += effect_errors(body, run)
     for e in errors:
         out("evidence: %s: %s" % (lid, e), err=True)
     if errors:
         return 1
-    out("evidence: %s cites run %s: it holds a baseline probe, a candidate probe and winner.diff"
+    out("evidence: %s cites run %s: it holds live baseline and candidate probes and winner.diff"
         % (lid, seg[1]))
     return 0
 

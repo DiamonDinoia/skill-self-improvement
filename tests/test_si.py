@@ -3,6 +3,7 @@
 import datetime
 import hashlib
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -726,14 +727,27 @@ def test_backup_fifo_in_tree_refused_before_fill(tmp_path, monkeypatch, capsys):
     assert list(dest.iterdir()) == []  # the reserved tree is removed
 
 
-GOOD_LESSON = "## L-001\n\nDate: 2026-12-17\nEvidence: runs/R1/winner.diff\nSupersedes: none\n\nA lesson.\n"
+GOOD_LESSON = """## L-001
+
+Date: 2026-12-17
+Evidence: runs/R1/winner.diff
+Effect: helped
+With: probes/g1 checkpoints/agg1
+Without: probes/baseline/base1 probes/d1
+Supersedes: none
+
+A lesson.
+"""
+NO_ENTRY_LESSON = re.sub(r"With: .*\nWithout: .*\n", "", GOOD_LESSON.replace(
+    "Effect: helped", "Effect: confounded").replace("A lesson.", "NO_ENTRY: one run."))
 
 
 def evidence_fixture(tmp_path):
     """A data dir with one complete contrast run R1 and a lessons file that cites it."""
     data = tmp_path / "data"
-    (data / "runs/R1/probes/baseline/base1").mkdir(parents=True)
-    (data / "runs/R1/probes/g1").mkdir()
+    for name in ("probes/baseline/base1", "probes/g1", "probes/d1", "checkpoints/agg1"):
+        (data / "runs/R1" / name).mkdir(parents=True)
+        (data / "runs/R1" / name / "trajectory.md").write_text("steps\n")
     (data / "runs/R1/winner.diff").write_text("diff\n")
     lessons = tmp_path / "lessons.md"
     lessons.write_text("# Lessons\n\n" + GOOD_LESSON)
@@ -745,6 +759,11 @@ def test_evidence_passes_on_a_complete_run(tmp_path):
     r = run_si("evidence", str(lessons), "--data", str(data))
     assert r.returncode == 0, r.stderr
     assert r.stdout.startswith("evidence: L-001 cites run R1:")
+    for text in (NO_ENTRY_LESSON, NO_ENTRY_LESSON.replace("confounded", "no observed effect"),
+                 GOOD_LESSON.replace("helped", "hurt")):
+        lessons.write_text(text)
+        r = run_si("evidence", str(lessons), "--data", str(data))
+        assert r.returncode == 0, (text, r.stderr)
 
 
 # One planted defect per clause of the check: mutator, expected stderr fragment.
@@ -760,8 +779,53 @@ EVIDENCE_DEFECTS = {
                            "cited path runs/R1/x.md does not exist"),
     "empty baseline": (lambda d, l: shutil.rmtree(d / "runs/R1/probes/baseline/base1"),
                        "has no baseline probe"),
-    "no candidate probe": (lambda d, l: shutil.rmtree(d / "runs/R1/probes/g1"),
+    "no candidate probe": (lambda d, l: [shutil.rmtree(d / "runs/R1/probes" / c) for c in ("g1", "d1")],
                            "has no candidate probe"),
+    "baseline run left no trajectory": (
+        lambda d, l: (d / "runs/R1/probes/baseline/base1/trajectory.md").write_text(""),
+        "has no baseline probe"),
+    "candidate runs left no trajectory": (
+        lambda d, l: [(d / "runs/R1/probes" / c / "trajectory.md").unlink() for c in ("g1", "d1")],
+        "has no candidate probe"),
+    "no Effect line": (lambda d, l: l.write_text(GOOD_LESSON.replace("Effect:", "Result:")),
+                       "Effect line is not one of"),
+    "unknown effect": (lambda d, l: l.write_text(GOOD_LESSON.replace("helped", "better")),
+                       "Effect line is not one of"),
+    "lesson from a confounded contrast": (
+        lambda d, l: l.write_text(GOOD_LESSON.replace("helped", "confounded")), "needs NO_ENTRY"),
+    "lesson with no observed effect": (
+        lambda d, l: l.write_text(GOOD_LESSON.replace("helped", "no observed effect")), "needs NO_ENTRY"),
+    "only the baseline folder holds a trajectory": (
+        lambda d, l: ([shutil.rmtree(d / "runs/R1/probes" / c) for c in ("g1", "d1")],
+                      (d / "runs/R1/probes/baseline/trajectory.md").write_text("steps\n")),
+        "has no candidate probe"),
+    "baseline run on the With line": (
+        lambda d, l: l.write_text(GOOD_LESSON.replace("checkpoints/agg1", "probes/baseline/base1")
+                                  .replace("Without: probes/baseline/base1", "Without: checkpoints/agg1")),
+        "needs 2 live candidate runs"),
+    "symlink to a run that is named already": (
+        lambda d, l: ((d / "runs/R1/probes/g2").symlink_to("g1"),
+                      l.write_text(GOOD_LESSON.replace("checkpoints/agg1", "probes/g2"))),
+        "needs 2 live candidate runs"),
+    "NO_ENTRY with an effect": (
+        lambda d, l: l.write_text(NO_ENTRY_LESSON.replace("confounded", "helped")),
+        "contradicts NO_ENTRY"),
+    "one run with the edit": (
+        lambda d, l: l.write_text(GOOD_LESSON.replace(" checkpoints/agg1", "")), "needs 2 live candidate runs"),
+    "one run named two times": (
+        lambda d, l: l.write_text(GOOD_LESSON.replace("checkpoints/agg1", "probes/./g1/")),
+        "needs 2 live candidate runs"),
+    "one run without the edit": (
+        lambda d, l: l.write_text(GOOD_LESSON.replace(" probes/d1", "")), "needs 2 live candidate runs"),
+    "dead run on the With line": (
+        lambda d, l: (d / "runs/R1/checkpoints/agg1/trajectory.md").unlink(), "needs 2 live candidate runs"),
+    "same run on both lines": (
+        lambda d, l: l.write_text(GOOD_LESSON.replace("Without: probes/baseline/base1", "Without: probes/g1")),
+        "needs 2 live candidate runs"),
+    "run of another round": (
+        lambda d, l: (shutil.copytree(d / "runs/R1", d / "runs/R2"),
+                      l.write_text(GOOD_LESSON.replace("checkpoints/agg1", "../R2/probes/g1"))),
+        "needs 2 live candidate runs"),
     "no winner.diff": (lambda d, l: (l.write_text(GOOD_LESSON.replace("winner.diff", "probes")),
                                      (d / "runs/R1/winner.diff").unlink()),
                        "has no winner.diff"),

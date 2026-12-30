@@ -988,7 +988,8 @@ rejection strings below become prompt text on the second attempt.
 
 <the error>
 
-Fix it in the candidate worktree and reply again.
+Fix it in the candidate worktree and reply again. When the error names files off the
+surface or a failed tree check, your other edits are still there. Revert only what the error names.
 
 The rejection strings, each named with its fix.
 

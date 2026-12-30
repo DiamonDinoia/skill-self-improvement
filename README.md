@@ -18,7 +18,7 @@ The loop obeys seven rules.
 6. The baseline wins when scores are equal. A failing judge, a regressed task check, or an unclear result also keeps the baseline.
 7. The approval request gives one line for each removed rule line and for each removed guardrail line, and labels a removed line that only cuts an example of a surviving rule.
 
-Each adoption appends one entry to `references/lessons.md` of the target skill. The entry cites the run that supports the change. `si.py evidence` stops an adoption when the cited run has no baseline probe, no candidate probe, or no winner diff. A confounded contrast gives the line `NO_ENTRY` in place of a lesson.
+Each adoption appends one entry to `references/lessons.md` of the target skill. The entry cites the run that supports the change. `si.py evidence` stops an adoption when the cited run has no baseline probe, no candidate probe, or no winner diff. A lesson names two or more runs with the change and two or more without it. A contrast that is confounded or shows no effect gives the line `NO_ENTRY` in place of a lesson.
 
 ## Session-end hook
 

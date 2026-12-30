@@ -71,7 +71,7 @@ def make_fixture(tmp_path):
         "---\n"
         "name: self-improvement\n"
         "description: test fixture\n"
-        "version: 0.4.0\n"
+        "version: 0.4.1\n"
         "---\n"
     )
     return tmp_path
